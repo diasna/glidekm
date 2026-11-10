@@ -97,7 +97,11 @@ impl Content {
         match self {
             Content::Text(s) => s.hash(&mut h),
             Content::Png(b) => b.hash(&mut h),
-            Content::Files(f) => f.hash(&mut h),
+            // Names and sizes only: the same files must hash alike whether
+            // read here or only listed (see `FileOffer`).
+            Content::Files(f) => {
+                return files_key(f.iter().map(|i| (i.name.as_str(), i.data.len() as u64)))
+            }
         }
         h.finish()
     }
@@ -181,6 +185,57 @@ pub fn save_files(dir: &Path, files: &[FileItem]) -> std::io::Result<Vec<PathBuf
         paths.push(p);
     }
     Ok(paths)
+}
+
+/// Identity of a set of files for change detection: names and sizes.
+pub fn files_key<'a>(items: impl Iterator<Item = (&'a str, u64)>) -> u64 {
+    let mut h = DefaultHasher::new();
+    2u8.hash(&mut h);
+    for (n, len) in items {
+        n.hash(&mut h);
+        len.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Files copied locally, not read yet: they are only offered to the other
+/// side, and read and sent when it pastes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileOffer {
+    pub paths: Vec<PathBuf>,
+    pub count: u16,
+    pub size: u64,
+    /// Same value as `Content::hash` of these files once read.
+    pub key: u64,
+}
+
+/// List copied files without reading them. Folders are skipped; None if
+/// nothing usable or the total is over the limit.
+pub fn offer_files(paths: &[PathBuf]) -> Option<FileOffer> {
+    let mut list = Vec::new();
+    let mut named = Vec::new();
+    let mut size = 0u64;
+    for p in paths {
+        let Ok(m) = std::fs::metadata(p) else {
+            continue;
+        };
+        let Some(name) = p.file_name() else { continue };
+        if !m.is_file() {
+            continue;
+        }
+        size += m.len();
+        list.push(p.clone());
+        named.push((sanitize_name(&name.to_string_lossy()), m.len()));
+    }
+    if list.is_empty() || list.len() > u16::MAX as usize || size > MAX_FILES as u64 {
+        return None;
+    }
+    Some(FileOffer {
+        count: list.len() as u16,
+        paths: list,
+        size,
+        key: files_key(named.iter().map(|(n, l)| (n.as_str(), *l))),
+    })
 }
 
 /// Read copied files. Folders are skipped; None if nothing usable or the
@@ -274,6 +329,16 @@ pub struct Assembler {
 }
 
 impl Assembler {
+    /// Id of the last transfer that completed.
+    pub fn done_id(&self) -> Option<u32> {
+        self.done_id
+    }
+
+    /// Whether chunks of transfer `id` have arrived (or it is complete).
+    pub fn receiving(&self, id: u32) -> bool {
+        self.done_id == Some(id) || (self.id == id && self.parts.iter().any(|p| p.is_some()))
+    }
+
     /// (chunks received, chunks expected) of the transfer in progress.
     pub fn progress(&self) -> (usize, usize) {
         (
@@ -336,6 +401,97 @@ impl Assembler {
     }
 }
 
+/// A paste that waits for offered files is abandoned after this long if no
+/// data comes, and after `PASTE_MAX` in any case.
+const PASTE_NO_DATA: Duration = Duration::from_secs(8);
+const PASTE_MAX: Duration = Duration::from_secs(120);
+/// How often the pull is repeated until data arrives.
+const PULL_EVERY: Duration = Duration::from_millis(1000);
+
+/// Receiving side of file offers: the other side's standing offer, and a
+/// paste (Ctrl+V) held back until its files have arrived.
+#[derive(Default)]
+pub struct Offers {
+    offered: Option<u32>,
+    /// Last offer whose files arrived (repeats of it don't re-arm).
+    taken: Option<u32>,
+    wait: Option<PasteWait>,
+}
+
+struct PasteWait {
+    id: u32,
+    since: Instant,
+    last_pull: Option<Instant>,
+}
+
+impl Offers {
+    /// The other side announced files.
+    pub fn offer(&mut self, id: u32) {
+        if self.taken != Some(id) {
+            self.offered = Some(id);
+        }
+    }
+
+    /// The clipboard changed since (on either side): no offer stands.
+    pub fn clear(&mut self) {
+        self.offered = None;
+    }
+
+    pub fn pending(&self) -> Option<u32> {
+        self.offered
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.wait.is_some()
+    }
+
+    /// Ctrl+V was pressed. True if it must be held back (files are on
+    /// their way, or were just asked for).
+    pub fn paste(&mut self) -> bool {
+        if self.wait.is_some() {
+            return true;
+        }
+        let Some(id) = self.offered else { return false };
+        self.wait = Some(PasteWait {
+            id,
+            since: Instant::now(),
+            last_pull: None,
+        });
+        true
+    }
+
+    /// Call regularly while `waiting`: Some(id) when a `ClipPull` should be
+    /// sent (now, and again until data flows). Gives up after a while.
+    pub fn poll(&mut self, asm: &Assembler) -> Option<u32> {
+        let w = self.wait.as_mut()?;
+        let flowing = asm.receiving(w.id);
+        let age = w.since.elapsed();
+        if age > PASTE_MAX || (!flowing && age > PASTE_NO_DATA) {
+            self.wait = None;
+            return None;
+        }
+        if flowing || w.last_pull.is_some_and(|t| t.elapsed() < PULL_EVERY) {
+            return None;
+        }
+        w.last_pull = Some(Instant::now());
+        Some(w.id)
+    }
+
+    /// Transfer `id` arrived complete. True if a held-back paste waits for it.
+    pub fn arrived(&mut self, id: Option<u32>) -> bool {
+        let Some(id) = id else { return false };
+        if self.offered == Some(id) {
+            self.offered = None;
+            self.taken = Some(id);
+        }
+        if self.wait.as_ref().is_some_and(|w| w.id == id) {
+            self.wait = None;
+            return true;
+        }
+        false
+    }
+}
+
 /// Detects local clipboard changes, ignoring what we set ourselves.
 #[derive(Default)]
 pub struct Watcher {
@@ -352,7 +508,11 @@ impl Watcher {
     /// sent; `send` false only records it (not connected), and the very first
     /// look is only recorded.
     pub fn changed(&mut self, current: &Content, send: bool) -> bool {
-        let h = current.hash();
+        self.changed_key(current.hash(), send)
+    }
+
+    /// `changed` for content known by its hash (e.g. `FileOffer::key`).
+    pub fn changed_key(&mut self, h: u64, send: bool) -> bool {
         let first = self.last.is_none();
         let differs = self.last != Some(h);
         self.last = Some(h);
@@ -383,6 +543,46 @@ mod tests {
             }
         }
         (a, out)
+    }
+
+    #[test]
+    fn offer_key_matches_content_hash() {
+        let dir = std::env::temp_dir().join(format!("glidekm-offer-{}", std::process::id()));
+        let files = vec![
+            FileItem {
+                name: "a.txt".into(),
+                data: b"hello".to_vec(),
+            },
+            FileItem {
+                name: "b.bin".into(),
+                data: vec![7; 3000],
+            },
+        ];
+        let paths = save_files(&dir, &files).unwrap();
+        let o = offer_files(&paths).unwrap();
+        assert_eq!((o.count, o.size), (2, 3005));
+        assert_eq!(o.key, Content::Files(files.clone()).hash());
+        assert_eq!(load_files(&o.paths).unwrap(), files);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(offer_files(&[dir]).is_none());
+    }
+
+    #[test]
+    fn paste_waits_for_offer() {
+        let mut o = Offers::default();
+        let asm = Assembler::default();
+        assert!(!o.paste()); // nothing offered: paste goes through
+        o.offer(5);
+        assert!(o.paste());
+        assert_eq!(o.poll(&asm), Some(5));
+        assert_eq!(o.poll(&asm), None); // not again right away
+        assert!(o.arrived(Some(5)));
+        assert!(!o.waiting());
+        o.offer(5); // repeats of a delivered offer don't re-arm
+        assert!(!o.paste());
+        o.offer(6);
+        o.clear();
+        assert!(!o.paste());
     }
 
     #[test]

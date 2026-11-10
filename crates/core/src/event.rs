@@ -83,6 +83,18 @@ pub enum Event {
         id: u32,
         missing: Vec<u16>,
     },
+    /// Either direction: files were copied here; they travel (as transfer
+    /// `id`) only when the other side pastes and asks with `ClipPull`.
+    /// Repeated while it stands; a newer clipboard replaces it.
+    ClipOffer {
+        id: u32,
+        count: u16,
+        size: u32,
+    },
+    /// Either direction: "send the files of offer `id` now".
+    ClipPull {
+        id: u32,
+    },
 }
 
 mod tag {
@@ -98,6 +110,8 @@ mod tag {
     pub const HELLO: u8 = 10;
     pub const CLIP: u8 = 11;
     pub const CLIP_NACK: u8 = 12;
+    pub const CLIP_OFFER: u8 = 13;
+    pub const CLIP_PULL: u8 = 14;
 }
 
 impl Event {
@@ -177,6 +191,16 @@ impl Event {
                     out.extend_from_slice(&m.to_le_bytes());
                 }
             }
+            Event::ClipOffer { id, count, size } => {
+                out.push(tag::CLIP_OFFER);
+                out.extend_from_slice(&id.to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
+                out.extend_from_slice(&size.to_le_bytes());
+            }
+            Event::ClipPull { id } => {
+                out.push(tag::CLIP_PULL);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
         }
     }
 
@@ -196,6 +220,14 @@ impl Event {
             |i: usize| -> Option<u16> { Some(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?])) };
         let i16_at = |i: usize| -> Option<i16> { u16_at(i).map(|v| v as i16) };
         let bool_at = |i: usize| -> Option<bool> { b.get(i).map(|v| *v != 0) };
+        let u32_at = |i: usize| -> Option<u32> {
+            Some(u32::from_le_bytes([
+                *b.get(i)?,
+                *b.get(i + 1)?,
+                *b.get(i + 2)?,
+                *b.get(i + 3)?,
+            ]))
+        };
         Some(match t {
             tag::ENTER => (
                 Event::Enter {
@@ -290,6 +322,15 @@ impl Event {
                     .collect::<Option<Vec<_>>>()?;
                 (Event::ClipNack { id, missing }, 7 + 2 * n)
             }
+            tag::CLIP_OFFER => (
+                Event::ClipOffer {
+                    id: u32_at(1)?,
+                    count: u16_at(5)?,
+                    size: u32_at(7)?,
+                },
+                11,
+            ),
+            tag::CLIP_PULL => (Event::ClipPull { id: u32_at(1)? }, 5),
             _ => return None,
         })
     }
@@ -357,6 +398,12 @@ mod tests {
                 id: 9,
                 missing: vec![1, 500, 65535],
             },
+            Event::ClipOffer {
+                id: 0x0102_0304,
+                count: 3,
+                size: 32 << 20,
+            },
+            Event::ClipPull { id: 77 },
         ];
         let bytes = encode_all(&evs);
         assert_eq!(Event::decode_all(&bytes), evs);

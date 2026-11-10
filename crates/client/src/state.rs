@@ -6,6 +6,10 @@ use crate::uinput::ABS_MAX;
 use glidekm_core::event::{bit_get, Event, KEY_BITS};
 use glidekm_core::keymap::MOUSE_BUTTONS;
 
+pub const KEY_LEFTCTRL: u16 = 29;
+pub const KEY_RIGHTCTRL: u16 = 97;
+pub const KEY_V: u16 = 47;
+
 pub struct State<S: Sink> {
     pub sink: S,
     pub active: bool,
@@ -71,6 +75,30 @@ impl<S: Sink> State<S> {
         self.release_all();
         self.active = false;
         self.est = None;
+    }
+
+    /// Ctrl (and no Alt or Super) is held: a V now means "paste".
+    pub fn ctrl_only(&self) -> bool {
+        let has = |c: &[u16]| self.keys.iter().any(|k| c.contains(k));
+        has(&[KEY_LEFTCTRL, KEY_RIGHTCTRL]) && !has(&[56, 100, 125, 126])
+    }
+
+    /// Tap Ctrl+V (pressing Ctrl only if it isn't held), each step in its
+    /// own input frame.
+    pub fn paste(&mut self) {
+        let ctrl = self
+            .keys
+            .iter()
+            .any(|k| *k == KEY_LEFTCTRL || *k == KEY_RIGHTCTRL);
+        let mut steps = vec![(KEY_V, true), (KEY_V, false)];
+        if !ctrl {
+            steps.insert(0, (KEY_LEFTCTRL, true));
+            steps.push((KEY_LEFTCTRL, false));
+        }
+        for (k, down) in steps {
+            self.sink.key(k, down);
+            self.sink.flush();
+        }
     }
 
     pub fn handle(&mut self, ev: Event) {

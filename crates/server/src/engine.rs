@@ -2,7 +2,7 @@
 //! OS events into `Input`s; the engine decides whether to block them, what to
 //! send to the client, and which cursor `Action`s to perform afterwards.
 
-use crate::hotkey::{vk_modifier, Hotkey};
+use crate::hotkey::{vk_modifier, Hotkey, MOD_ALT, MOD_CTRL, MOD_WIN};
 use crate::layout::{Layout, Step};
 use crate::net::Shared;
 use glidekm_core::event::{bit_set, Event};
@@ -378,6 +378,19 @@ impl Engine {
                 );
                 return true;
             }
+        }
+
+        // Ctrl+V here while the Deck offers copied files: hold the paste
+        // back; the clipboard thread fetches the files and then replays it.
+        if !self.is_remote()
+            && down
+            && vk == 0x56
+            && mods_before & (MOD_CTRL | MOD_ALT | MOD_WIN) == MOD_CTRL
+            && self.shared.alive.load(Ordering::Relaxed)
+            && self.shared.clip_offers.lock().unwrap().paste()
+        {
+            self.swallow[vki] = true;
+            return true;
         }
 
         if !self.is_remote() {

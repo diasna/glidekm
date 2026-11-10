@@ -372,6 +372,10 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 unsafe extern "system" fn kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+        if kb.dwExtraInfo == crate::clipboard::INJECT_TAG {
+            // Our own replayed paste: straight to the focused app.
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
         let inp = Input::Key {
             vk: kb.vkCode,
             scan: kb.scanCode,

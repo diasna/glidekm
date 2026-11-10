@@ -41,7 +41,12 @@ pub struct Shared {
     pub clip_out: Mutex<Option<glidekm_core::clip::Outbox>>,
     /// A message for the tray to show (title, text).
     notice: Mutex<Option<(String, String)>>,
-    pub clip_in: Mutex<Option<glidekm_core::clip::Content>>,
+    /// A finished transfer from the Deck (content, transfer id).
+    pub clip_in: Mutex<Option<(glidekm_core::clip::Content, u32)>>,
+    /// Files the Deck offered, and a local paste waiting for them.
+    pub clip_offers: Mutex<glidekm_core::clip::Offers>,
+    /// The Deck asked for the files of this offer of ours.
+    pub clip_pull: Mutex<Option<u32>>,
     /// Clipboard transfer in progress, for the UI.
     xfer: Mutex<Option<Xfer>>,
 }
@@ -64,6 +69,8 @@ impl Shared {
             clip_out: Mutex::new(None),
             notice: Mutex::new(None),
             clip_in: Mutex::new(None),
+            clip_offers: Mutex::new(Default::default()),
+            clip_pull: Mutex::new(None),
             xfer: Mutex::new(None),
         })
     }
@@ -496,9 +503,15 @@ fn recv_loop(sock: UdpSocket, conn: Arc<Mutex<Conn>>, shared: Arc<Shared>, tx: S
                         } else {
                             shared.set_xfer(false, *kind, got, total);
                         }
-                        if done.is_some() {
-                            *shared.clip_in.lock().unwrap() = done;
+                        if let Some(c) = done {
+                            *shared.clip_in.lock().unwrap() = Some((c, *id));
                         }
+                    }
+                    if let Event::ClipOffer { id, .. } = &ev {
+                        shared.clip_offers.lock().unwrap().offer(*id);
+                    }
+                    if let Event::ClipPull { id } = &ev {
+                        *shared.clip_pull.lock().unwrap() = Some(*id);
                     }
                     if let Event::ClipNack { id, missing } = &ev {
                         if let Some(ob) = shared.clip_out.lock().unwrap().as_ref() {

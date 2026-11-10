@@ -308,6 +308,43 @@ mod sys {
         d.extend_from_slice(&[0, 0]);
         put(CF_HDROP, &d)
     }
+
+    /// Press Ctrl+V for the focused app (Ctrl only if not already held).
+    pub fn paste() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+            KEYEVENTF_KEYUP, VK_CONTROL,
+        };
+        let key = |vk: u16, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: super::INJECT_TAG,
+                },
+            },
+        };
+        let ctrl_held = unsafe { GetAsyncKeyState(VK_CONTROL as i32) } < 0;
+        let mut v = Vec::new();
+        if !ctrl_held {
+            v.push(key(VK_CONTROL, false));
+        }
+        v.push(key(0x56, false));
+        v.push(key(0x56, true));
+        if !ctrl_held {
+            v.push(key(VK_CONTROL, true));
+        }
+        unsafe {
+            SendInput(
+                v.len() as u32,
+                v.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -331,7 +368,12 @@ mod sys {
     pub fn set_files(_: &[PathBuf]) -> bool {
         false
     }
+    pub fn paste() {}
 }
+
+/// Marks the keys of a replayed paste so the keyboard hook lets them through.
+#[cfg(windows)]
+pub const INJECT_TAG: usize = 0x676b_6d76;
 
 pub fn spawn(shared: Arc<Shared>, tx: Sender<Event>) {
     let _ = std::thread::Builder::new()
@@ -372,6 +414,13 @@ fn apply(c: &Content) -> Option<String> {
     }
 }
 
+/// Our copied files, offered to the Deck and sent when it pastes.
+struct Pending {
+    id: u32,
+    offer: clip::FileOffer,
+    last_sent: Option<Instant>,
+}
+
 fn run(shared: Arc<Shared>, tx: Sender<Event>) {
     let mut w = Watcher::default();
     let mut id = (glidekm_core::session::now_millis() as u32) | 1;
@@ -379,33 +428,84 @@ fn run(shared: Arc<Shared>, tx: Sender<Event>) {
     let mut settle: Option<(u32, bool)> = None;
     let mut settled_since = Instant::now();
     let mut last_poll = Instant::now();
+    let mut pending: Option<Pending> = None;
     loop {
         std::thread::sleep(Duration::from_millis(100));
         let alive = shared.alive.load(Ordering::Relaxed);
 
-        // Ask the Deck again for chunks of an incoming transfer that stalled.
-        let stalled = shared
-            .clip_asm
-            .lock()
-            .unwrap()
-            .stalled(Duration::from_millis(300));
+        // Ask the Deck again for chunks of an incoming transfer that stalled,
+        // and for the files a held-back paste waits for.
+        let (stalled, pull) = {
+            let mut a = shared.clip_asm.lock().unwrap();
+            let pull = shared.clip_offers.lock().unwrap().poll(&a);
+            (a.stalled(Duration::from_millis(300)), pull)
+        };
         if let Some((tid, missing)) = stalled {
             debug!("clipboard: asking for {} missing chunks", missing.len());
             let _ = tx.send(Event::ClipNack { id: tid, missing });
         }
+        if let Some(pid) = pull {
+            debug!("clipboard: pasting - asking the Deck for its files");
+            let _ = tx.send(Event::ClipPull { id: pid });
+        }
 
         // From the Deck.
         let incoming = shared.clip_in.lock().unwrap().take();
-        if let Some(c) = incoming {
+        if let Some((c, tid)) = incoming {
             w.set_remote(&c);
+            pending = None; // our clipboard is replaced
+            let paste = {
+                let mut o = shared.clip_offers.lock().unwrap();
+                let p = o.arrived(Some(tid));
+                if !p {
+                    o.clear();
+                }
+                p
+            };
             if let Some(msg) = apply(&c) {
                 debug!("clipboard: received {} bytes", c.size());
-                if !matches!(c, Content::Text(_)) || c.size() > 8000 {
+                if paste {
+                    sys::paste();
+                } else if !matches!(c, Content::Text(_)) || c.size() > 8000 {
                     shared.set_notice("Received from your Steam Deck", &msg);
                 }
             }
             last_seq = Some(sys::seq());
             continue;
+        }
+
+        // The Deck pastes: now our offered files travel.
+        let pulled = shared.clip_pull.lock().unwrap().take();
+        if let (Some(pid), Some(p)) = (pulled, pending.as_ref()) {
+            if pid == p.id {
+                match clip::load_files(&p.offer.paths).map(Content::Files) {
+                    Some(c) => {
+                        if !send(&shared, &tx, p.id, &c) {
+                            return;
+                        }
+                    }
+                    None => shared.set_notice(
+                        "Not sent to your Steam Deck",
+                        "The copied files can no longer be read.",
+                    ),
+                }
+            }
+        }
+
+        // Keep reminding the Deck of our offer (packets get lost, the Deck
+        // may reconnect).
+        if let Some(p) = pending.as_mut() {
+            if alive
+                && p.last_sent
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                p.last_sent = Some(Instant::now());
+                let _ = tx.send(Event::ClipOffer {
+                    id: p.id,
+                    count: p.offer.count,
+                    size: p.offer.size as u32,
+                });
+            }
         }
 
         if last_poll.elapsed() < Duration::from_millis(400) {
@@ -433,50 +533,79 @@ fn run(shared: Arc<Shared>, tx: Sender<Event>) {
         last_seq = Some(seq);
         let cur = match sys::get() {
             Some(sys::Read::Content(c)) => c,
-            Some(sys::Read::Files(paths)) => match clip::load_files(&paths) {
-                Some(f) => Content::Files(f),
-                None => {
-                    if alive {
-                        shared.set_notice(
-                            "Not sent to your Steam Deck",
-                            "Only files (not folders) up to 32 MB in total can be shared.",
-                        );
+            // Copied files are only announced; they are read and sent when
+            // the Deck pastes (Ctrl+V there).
+            Some(sys::Read::Files(paths)) => {
+                match clip::offer_files(&paths) {
+                    Some(offer) => {
+                        if w.changed_key(offer.key, alive) {
+                            debug!(
+                                "clipboard: offering {} files ({} bytes)",
+                                offer.count, offer.size
+                            );
+                            shared.clip_offers.lock().unwrap().clear();
+                            pending = Some(Pending {
+                                id,
+                                offer,
+                                last_sent: None,
+                            });
+                            id = id.wrapping_add(1);
+                        }
                     }
-                    continue;
+                    None => {
+                        pending = None;
+                        if alive {
+                            shared.set_notice(
+                                "Not sent to your Steam Deck",
+                                "Only files (not folders) up to 32 MB in total can be shared.",
+                            );
+                        }
+                    }
                 }
-            },
+                continue;
+            }
             None => continue,
         };
         if !w.changed(&cur, alive) {
             continue;
         }
-        let Some(chunks) = clip::split(id, &cur) else {
-            continue;
-        };
-        debug!("clipboard: sending {} bytes", cur.size());
-        *shared.clip_out.lock().unwrap() = Some(Outbox::new(id, chunks.clone()));
-        id = id.wrapping_add(1);
-        let total = chunks.len();
-        let kind = match cur {
-            Content::Text(_) => 0,
-            Content::Png(_) => 1,
-            Content::Files(_) => 2,
-        };
-        for (i, c) in chunks.into_iter().enumerate() {
-            if tx.send(c).is_err() {
-                return;
-            }
-            shared.set_xfer(true, kind, i + 1, total);
-            if i % 4 == 3 {
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        pending = None;
+        shared.clip_offers.lock().unwrap().clear();
+        if !send(&shared, &tx, id, &cur) {
+            return;
         }
-        // Same rule as for received content: images and files always get a
-        // notification (even a tiny file), text only when it is large.
-        if !matches!(cur, Content::Text(_)) || cur.size() > 8000 {
-            shared.set_notice("Sent to your Steam Deck", &sent_text(&cur));
+        id = id.wrapping_add(1);
+    }
+}
+
+/// Send content to the Deck as transfer `id`; false if the network is gone.
+fn send(shared: &Shared, tx: &Sender<Event>, id: u32, cur: &Content) -> bool {
+    let Some(chunks) = clip::split(id, cur) else {
+        return true;
+    };
+    debug!("clipboard: sending {} bytes", cur.size());
+    *shared.clip_out.lock().unwrap() = Some(Outbox::new(id, chunks.clone()));
+    let total = chunks.len();
+    let kind = match cur {
+        Content::Text(_) => 0,
+        Content::Png(_) => 1,
+        Content::Files(_) => 2,
+    };
+    for (i, c) in chunks.into_iter().enumerate() {
+        if tx.send(c).is_err() {
+            return false;
+        }
+        shared.set_xfer(true, kind, i + 1, total);
+        if i % 4 == 3 {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
+    // Same rule as for received content: images and files always get a
+    // notification (even a tiny file), text only when it is large.
+    if !matches!(cur, Content::Text(_)) || cur.size() > 8000 {
+        shared.set_notice("Sent to your Steam Deck", &sent_text(cur));
+    }
+    true
 }
 
 fn sent_text(c: &Content) -> String {

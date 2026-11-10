@@ -4,7 +4,7 @@
 //! polls the clipboard, reports changes, and applies content received from
 //! the PC.
 
-use glidekm_core::clip::{self, Content, Watcher};
+use glidekm_core::clip::{self, Content, FileOffer, Watcher};
 use glidekm_core::{debug, info, warn};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,23 +17,34 @@ use std::time::{Duration, Instant};
 pub struct Clip {
     /// Content received from the PC, to put on the clipboard.
     pub set: Sender<Content>,
-    /// Local clipboard changes, to send to the PC.
-    pub changed: Receiver<Content>,
+    /// Whether each `set` made it onto the clipboard (in order).
+    pub written: Receiver<bool>,
+    /// Local clipboard changes, to send (or, for files, offer) to the PC.
+    pub changed: Receiver<Local>,
     /// Whether a PC is connected (changes made while offline are not sent).
     pub connected: Arc<AtomicBool>,
+}
+
+/// A local clipboard change.
+pub enum Local {
+    Content(Content),
+    /// Copied files: only listed, read when the PC pastes.
+    Files(FileOffer),
 }
 
 impl Clip {
     pub fn spawn() -> Clip {
         let (set, set_rx) = mpsc::channel();
         let (out_tx, changed) = mpsc::channel();
+        let (written_tx, written) = mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
         let c = connected.clone();
         let _ = std::thread::Builder::new()
             .name("clipboard".into())
-            .spawn(move || run(set_rx, out_tx, c));
+            .spawn(move || run(set_rx, out_tx, written_tx, c));
         Clip {
             set,
+            written,
             changed,
             connected,
         }
@@ -47,7 +58,12 @@ enum Tool {
     Xsel,
 }
 
-fn run(set_rx: Receiver<Content>, out: Sender<Content>, connected: Arc<AtomicBool>) {
+fn run(
+    set_rx: Receiver<Content>,
+    out: Sender<Local>,
+    written: Sender<bool>,
+    connected: Arc<AtomicBool>,
+) {
     let mut w = Watcher::default();
     let mut tool: Option<Tool> = None;
     let mut warned = false;
@@ -56,12 +72,15 @@ fn run(set_rx: Receiver<Content>, out: Sender<Content>, connected: Arc<AtomicBoo
         match set_rx.recv_timeout(Duration::from_millis(400)) {
             Ok(c) => {
                 w.set_remote(&c);
+                let mut ok = false;
                 if let Some(tl) = tool.or_else(detect) {
                     if write(tl, &c) {
                         tool = Some(tl);
+                        ok = true;
                         debug!("clipboard: received {} bytes", c.size());
                     }
                 }
+                let _ = written.send(ok);
             }
             Err(RecvTimeoutError::Timeout) => {
                 if tool.is_none() {
@@ -79,11 +98,13 @@ fn run(set_rx: Receiver<Content>, out: Sender<Content>, connected: Arc<AtomicBoo
                 }
                 let Some(tl) = tool else { continue };
                 if let Some(cur) = read(tl, &mut cache) {
-                    if w.changed(&cur, connected.load(Ordering::Relaxed)) {
-                        debug!("clipboard: sending {} bytes", cur.size());
-                        if out.send(cur).is_err() {
-                            return;
-                        }
+                    let send = connected.load(Ordering::Relaxed);
+                    let changed = match &cur {
+                        Local::Content(c) => w.changed(c, send),
+                        Local::Files(o) => w.changed_key(o.key, send),
+                    };
+                    if changed && out.send(cur).is_err() {
+                        return;
                     }
                 }
             }
@@ -174,7 +195,7 @@ struct ReadCache {
     uris: String,
 }
 
-fn read(t: Tool, cache: &mut ReadCache) -> Option<Content> {
+fn read(t: Tool, cache: &mut ReadCache) -> Option<Local> {
     let ty = types(t);
     let has = |m: &str| ty.lines().any(|l| l == m);
     if has("text/uri-list") && t != Tool::Xsel {
@@ -199,8 +220,8 @@ fn read(t: Tool, cache: &mut ReadCache) -> Option<Content> {
         if paths.is_empty() {
             return None;
         }
-        return match clip::load_files(&paths) {
-            Some(f) => Some(Content::Files(f)),
+        return match clip::offer_files(&paths) {
+            Some(o) => Some(Local::Files(o)),
             None => {
                 warn!("clipboard: files not shared (folders, or over 32 MB in total)");
                 None
@@ -221,14 +242,14 @@ fn read(t: Tool, cache: &mut ReadCache) -> Option<Content> {
         };
         let b = run_cmd(args, None, clip::MAX_TEXT)?;
         let s = String::from_utf8(b).ok()?;
-        return (!s.is_empty()).then(|| Content::Text(clip::normalize(&s)));
+        return (!s.is_empty()).then(|| Local::Content(Content::Text(clip::normalize(&s))));
     }
     let args: &[&str] = match t {
         Tool::WlClipboard => &["wl-paste", "--type", "image/png"],
         _ => &["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
     };
     let b = run_cmd(args, None, clip::MAX_IMAGE)?;
-    (b.len() > 4 && b[0] == 0x89 && &b[1..4] == b"PNG").then_some(Content::Png(b))
+    (b.len() > 4 && b[0] == 0x89 && &b[1..4] == b"PNG").then_some(Local::Content(Content::Png(b)))
 }
 
 fn parse_uri_list(s: &str) -> Vec<PathBuf> {

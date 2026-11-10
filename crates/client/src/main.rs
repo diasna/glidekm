@@ -49,6 +49,14 @@ struct Daemon {
     clip: clipboard::Clip,
     /// Last outgoing clipboard transfer, kept for repair requests.
     clip_out: Option<glidekm_core::clip::Outbox>,
+    /// Files the PC offered, and a Ctrl+V held back until they arrive.
+    offers: glidekm_core::clip::Offers,
+    /// Files copied here, offered to the PC: (transfer id, files, last offered).
+    pending: Option<(u32, glidekm_core::clip::FileOffer, Option<Instant>)>,
+    /// Clipboard writes asked for / finished, and the write after which to
+    /// tap Ctrl+V (the received files are then on the clipboard).
+    writes: (u64, u64),
+    paste_after_write: Option<u64>,
 }
 
 fn run() -> Result<(), String> {
@@ -119,6 +127,10 @@ fn run() -> Result<(), String> {
         screens: screen::Detector::new(),
         clip: clipboard::Clip::spawn(),
         clip_out: None,
+        offers: Default::default(),
+        pending: None,
+        writes: (0, 0),
+        paste_after_write: None,
     };
 
     // Each iteration (re)applies the configuration; `serve` returns when the
@@ -329,9 +341,58 @@ fn serve(sock: &UdpSocket, psk: Option<[u8; 32]>, d: &mut Daemon) {
                                         if let Some(t) =
                                             clip_asm.push(*id, *kind, *idx, *count, data)
                                         {
+                                            let paste = d.offers.arrived(Some(*id));
+                                            if !paste {
+                                                d.offers.clear();
+                                            }
+                                            d.pending = None; // our clipboard is replaced
+                                            d.writes.0 += 1;
+                                            if paste {
+                                                d.paste_after_write = Some(d.writes.0);
+                                            }
                                             let _ = d.clip.set.send(t);
                                         }
                                         continue;
+                                    }
+                                    if let Event::ClipOffer { id, .. } = &ev {
+                                        d.offers.offer(*id);
+                                        continue;
+                                    }
+                                    if let Event::ClipPull { id } = &ev {
+                                        // The PC pastes: now our files travel.
+                                        if let Some((pid, offer, _)) =
+                                            d.pending.as_ref().filter(|o| o.0 == *id)
+                                        {
+                                            let c = glidekm_core::clip::load_files(&offer.paths)
+                                                .map(glidekm_core::clip::Content::Files);
+                                            let chunks =
+                                                c.and_then(|c| glidekm_core::clip::split(*pid, &c));
+                                            match chunks {
+                                                Some(ch) => {
+                                                    d.clip_out =
+                                                        Some(glidekm_core::clip::Outbox::new(
+                                                            *pid,
+                                                            ch.clone(),
+                                                        ));
+                                                    send_paced(sock, p, ch);
+                                                }
+                                                _ => {
+                                                    warn!("clipboard: cannot send the copied files")
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    // Ctrl+V while the PC offers files: hold it
+                                    // back until they are on the clipboard here.
+                                    if let Event::Key {
+                                        code: state::KEY_V,
+                                        down: true,
+                                    } = ev
+                                    {
+                                        if d.st.active && d.st.ctrl_only() && d.offers.paste() {
+                                            continue;
+                                        }
                                     }
                                     d.st.handle(ev);
                                 }
@@ -361,14 +422,61 @@ fn serve(sock: &UdpSocket, psk: Option<[u8; 32]>, d: &mut Daemon) {
         d.clip
             .connected
             .store(peer.is_some(), std::sync::atomic::Ordering::Relaxed);
-        while let Ok(content) = d.clip.changed.try_recv() {
+        while let Ok(local) = d.clip.changed.try_recv() {
             let Some(p) = peer.as_ref() else { continue };
-            let Some(chunks) = glidekm_core::clip::split(clip_id, &content) else {
-                continue;
-            };
-            d.clip_out = Some(glidekm_core::clip::Outbox::new(clip_id, chunks.clone()));
+            d.offers.clear();
+            match local {
+                // Copied files are only announced (below); they are read
+                // and sent when the PC pastes.
+                clipboard::Local::Files(o) => {
+                    debug!("clipboard: offering {} files ({} bytes)", o.count, o.size);
+                    d.pending = Some((clip_id, o, None));
+                }
+                clipboard::Local::Content(content) => {
+                    d.pending = None;
+                    let Some(chunks) = glidekm_core::clip::split(clip_id, &content) else {
+                        continue;
+                    };
+                    debug!("clipboard: sending {} bytes", content.size());
+                    d.clip_out = Some(glidekm_core::clip::Outbox::new(clip_id, chunks.clone()));
+                    send_paced(sock, p, chunks);
+                }
+            }
             clip_id = clip_id.wrapping_add(1);
-            send_paced(sock, p, chunks);
+        }
+
+        // Keep reminding the PC of our offer (packets get lost, it may
+        // reconnect).
+        if let (Some(p), Some((id, o, last))) = (peer.as_ref(), d.pending.as_mut()) {
+            if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                *last = Some(Instant::now());
+                let ev = Event::ClipOffer {
+                    id: *id,
+                    count: o.count,
+                    size: o.size as u32,
+                };
+                if let Ok(pkt) = p.tr.seal(&encode_all(&[ev])) {
+                    let _ = sock.send_to(&pkt, p.addr);
+                }
+            }
+        }
+
+        // A held-back Ctrl+V: ask the PC for its files, and paste once they
+        // are on the clipboard.
+        if let (Some(p), Some(id)) = (peer.as_ref(), d.offers.poll(&clip_asm)) {
+            debug!("clipboard: pasting - asking the PC for its files");
+            if let Ok(pkt) = p.tr.seal(&encode_all(&[Event::ClipPull { id }])) {
+                let _ = sock.send_to(&pkt, p.addr);
+            }
+        }
+        while let Ok(ok) = d.clip.written.try_recv() {
+            d.writes.1 += 1;
+            if d.paste_after_write == Some(d.writes.1) {
+                d.paste_after_write = None;
+                if ok && d.st.active {
+                    d.st.paste();
+                }
+            }
         }
 
         // Ask the PC again for chunks of an incoming transfer that stalled.
