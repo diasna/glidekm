@@ -73,18 +73,25 @@ fn run(
             Ok(c) => {
                 w.set_remote(&c);
                 let mut ok = false;
-                if let Some(tl) = tool.or_else(detect) {
+                // Try every tool the session offers (the first may be a
+                // display that does not take our writes).
+                for tl in detect_all() {
                     if write(tl, &c) {
-                        tool = Some(tl);
                         ok = true;
-                        debug!("clipboard: received {} bytes", c.size());
+                        debug!("clipboard: received {} bytes via {tl:?}", c.size());
+                        break;
                     }
+                    warn!("clipboard: writing with {tl:?} failed");
                 }
                 let _ = written.send(ok);
             }
             Err(RecvTimeoutError::Timeout) => {
-                if tool.is_none() {
-                    tool = detect();
+                // Looked up every time: the service can start in Game Mode and
+                // outlive a switch to Desktop Mode (a different display).
+                let now = detect_all().first().copied();
+                if now != tool {
+                    tool = now;
+                    cache = ReadCache::default();
                     match tool {
                         Some(t) => info!("clipboard sharing via {t:?}"),
                         None if !warned => {
@@ -121,9 +128,9 @@ fn which(name: &str) -> bool {
         .any(|d| d.join(name).is_file())
 }
 
-/// First tool installed for the current session (an empty clipboard makes
-/// the tools fail, so they can't be probed by reading).
-fn detect() -> Option<Tool> {
+/// Tools installed for the current session, best first (an empty clipboard
+/// makes the tools fail, so they can't be probed by reading).
+fn detect_all() -> Vec<Tool> {
     let env = session_env();
     let has_wl = env.iter().any(|(k, _)| *k == "WAYLAND_DISPLAY");
     let has_x = env.iter().any(|(k, _)| *k == "DISPLAY");
@@ -137,7 +144,7 @@ fn detect() -> Option<Tool> {
     if has_x && which("xsel") {
         order.push(Tool::Xsel);
     }
-    order.into_iter().next()
+    order
 }
 
 /// Display variables for the desktop session. The systemd user service does
@@ -171,6 +178,20 @@ pub(crate) fn session_env() -> Vec<(&'static str, String)> {
         xs.sort();
         if let Some(x) = xs.first() {
             v.push(("DISPLAY", format!(":{}", &x[1..])));
+        }
+    }
+    // KDE's Xwayland (Desktop Mode) only accepts clients with its cookie
+    // file; Game Mode's X server needs none.
+    if let Ok(a) = std::env::var("XAUTHORITY") {
+        v.push(("XAUTHORITY", a));
+    } else if let Ok(rd) = std::fs::read_dir(&rt) {
+        let newest = rd
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("xauth_"))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .max();
+        if let Some((_, p)) = newest {
+            v.push(("XAUTHORITY", p.to_string_lossy().into_owned()));
         }
     }
     v
